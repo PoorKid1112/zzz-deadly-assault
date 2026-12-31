@@ -1,7 +1,7 @@
 [project]
 name = "zzz-deadly-assault"
 version = "1.2.2"
-description = "绝区零一条龙（ZZZOD）危局强袭战自动挑战插件"
+description = "Deadly Assault auto-challenge plugin for ZenlessZoneZero-OneDragon"
 requires-python = ">=3.11"
 readme = "README.md"
 license = { text = "MIT" }
