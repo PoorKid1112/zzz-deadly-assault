@@ -17,11 +17,14 @@ from one_dragon.base.operation.operation_node import operation_node
 from one_dragon.base.operation.operation_notify import NotifyTiming, node_notify
 from one_dragon.base.operation.operation_round_result import OperationRoundResult
 from one_dragon.base.screen.screen_area import ScreenArea
+from one_dragon.utils import cv2_utils, str_utils
+from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 from zzz_od.application.zzz_application import ZApplication
 from zzz_od.context.zzz_context import ZContext
 from zzz_od.operation.back_to_normal_world import BackToNormalWorld
 from zzz_od.operation.deploy import Deploy
+from zzz_od.screen_area.screen_normal_world import ScreenNormalWorldEnum
 
 from . import const
 from .config import DeadlyAssaultConfig
@@ -113,7 +116,10 @@ class DeadlyAssaultApp(ZApplication):
             ['选定敌方', '配队指引', '重置全部关卡', '荣誉酬赏'],
             threshold=0.6,
         )
-        return len(results) >= 2
+        # 关卡详情同样包含「配队指引」和「荣誉酬赏」，不能仅凭这两项误判为主界面
+        return len(results) >= 2 and any(
+            '选定敌方' in word or '重置全部关卡' in word for word in results
+        )
 
     def has_ocr_text(self, screen: MatLike | None, candidates: list[str]) -> bool:
         """检查截图中是否存在任一候选关键词（支持包含匹配，避免标点符号/空格导致字典键失配）。"""
@@ -745,56 +751,86 @@ class DeadlyAssaultApp(ZApplication):
             log.warning('%s 区域内未检测到 EMPTY 标识，等待重试', chosen_slot_name)
             return self.round_retry(f'未在{chosen_slot_name}检测到EMPTY标识', wait=1.5)
 
+    def _clear_button_hover(self) -> None:
+        """选敌、下一步、出战共用右下角，前台点击后移开光标避免遮挡下一帧 OCR。"""
+        if not getattr(self.ctx.controller, 'background_mode', False):
+            self.ctx.controller.mouse_move(ScreenNormalWorldEnum.UID.value.center)
+
+    def _read_button(self, area: ScreenArea, labels: tuple[str, ...]) -> str | None:
+        """对当前截图的目标按钮区域做单行识别，漏字时再用局部检测框合并文字。"""
+        if self.last_screenshot is None:
+            return None
+        crop = cv2_utils.crop_image_only(self.last_screenshot, area.rect)
+        if crop.size == 0:
+            return None
+        expected = {str_utils.remove_whitespace(gt(label, 'game')): label for label in labels}
+        for single_line in (True, False):
+            text = self.ctx.ocr.run_ocr_single_line(crop, threshold=0.6, strict_one_line=single_line)
+            word = str_utils.remove_whitespace(text)
+            if word and word in expected:
+                return expected[word]
+            # 「一」易被光标挡住，仅在进战按钮区域内允许这一种缺字
+            if word == '下步' and '下一步' in labels:
+                return '下一步'
+        return None
+
     @node_from(from_name='选择首领关卡', status=STATUS_BATTLE_TARGET)
     @operation_node(name='点击选定敌方', node_max_retry_times=5)
     def click_select_enemy(self) -> OperationRoundResult:
         """在危局主界面右下角点击选定敌方 (Step 13/17/21 点击 EMPTY 槽位后，进入 Step 14/18/22 关卡详情)。"""
         area = self.ctx.screen_loader.get_area('危局强袭战-主界面', '选定敌方')
-        return self.round_by_ocr_and_click(
+        if area is None:
+            return self.round_fail('未配置选定敌方区域', wait=0)
+        result = self.round_by_ocr_and_click(
             self.last_screenshot,
             target_cn='选定敌方',
             area=area,
             crop_first=False,
-            success_wait=2.0,
+            pre_delay=0.3,
+            success_wait=0.25,
             retry_wait=1.5,
         )
+        if not result.is_success:
+            return result
+        time.sleep(0.15)
+        self._clear_button_hover()
+        return self.round_success(result.status, wait=1.8)
 
     @node_from(from_name='点击选定敌方')
     @operation_node(name='点击下一步', node_max_retry_times=5)
     def click_next(self) -> OperationRoundResult:
-        """在关卡详情页面点击下一步或开始挑战 (Step 14, 18, 22)。
-
-        不同账号或关卡完成状态下，右下角按钮文本可能为'下一步'或'开始挑战'，OR 分支检测满足其一即点击。
-        """
+        """在关卡详情页面仅识别右下角进战按钮（下一步/开始挑战/挑战），OCR 匹配后才点击 (Step 14, 18, 22)。"""
         area = self.ctx.screen_loader.get_area('危局强袭战-关卡详情', '下一步')
-        res = self.round_by_ocr_and_click_by_priority(
-            target_cn_list=['下一步', '开始挑战', '挑战'],
-            screen=self.last_screenshot,
-            area=area,
-            crop_first=False,
-            success_wait=2.0,
-            retry_wait=1.5,
+        if area is None:
+            return self.round_fail('未配置关卡详情进战区域', wait=0)
+
+        label = self._read_button(area, ('下一步', '开始挑战', '挑战'))
+        if label is None:
+            if self.node_retry_times == 0:
+                self._clear_button_hover()
+            if self.node_retry_times == self.node_max_retry_times and self.last_screenshot is not None:
+                # 仅保留最后一次按钮局部截图便于排查，不保存整屏或 UID
+                path = self.ctx.get_plugin_data_dir(const.APP_ID) / 'last_next_button.png'
+                crop = cv2_utils.crop_image_only(self.last_screenshot, area.rect)
+                if crop.size:
+                    cv2_utils.save_image(crop, str(path))
+                    log.warning('进战文字识别失败，按钮局部截图已保存至 %s', path)
+            log.warning('未在关卡详情右下角检测到下一步或开始挑战按钮，等待重试')
+            return self.round_retry('右下角未识别到下一步或开始挑战', wait=1.0)
+
+        result = self.round_by_click_area(
+            '危局强袭战-关卡详情',
+            '下一步',
+            pre_delay=0.15,
+            success_wait=0.2,
+            retry_wait=1.0,
         )
-        if res.is_success:
-            log.info('成功点击右下角进战按钮: %s', res.status)
-            return self.round_success()
-
-        # 备选：全屏匹配目标文字
-        words = self.ctx.ocr.match_words(self.last_screenshot, ['下一步', '开始挑战', '挑战'], threshold=0.6)
-        for k in ['下一步', '开始挑战', '挑战']:
-            if k in words:
-                log.info('全屏 OCR 找到 %s，点击目标位置', k)
-                return self.round_by_ocr_and_click(
-                    self.last_screenshot,
-                    target_cn=k,
-                    crop_first=False,
-                    success_wait=2.0,
-                    retry_wait=1.5,
-                )
-
-        # 严格遵守规范：绝不盲目点击固定坐标！若未识别到文字，进行重试
-        log.warning('未在关卡详情界面检测到下一步或开始挑战按钮，等待重试')
-        return self.round_retry('未识别到下一步或开始挑战文字', wait=1.5)
+        if not result.is_success:
+            return result
+        time.sleep(0.15)
+        self._clear_button_hover()
+        log.info('成功点击右下角进战按钮: %s', label)
+        return self.round_success(label, wait=1.8)
 
     @node_from(from_name='点击下一步')
     @operation_node(name='检查锁定出战弹窗')
