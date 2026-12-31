@@ -12,6 +12,7 @@ import numpy as np
 from one_dragon.base.geometry.point import Point
 from one_dragon.base.geometry.rectangle import Rect
 from one_dragon.base.operation.application import application_const
+from one_dragon.base.operation.operation_base import OperationResult
 from one_dragon.base.operation.operation_edge import node_from
 from one_dragon.base.operation.operation_node import operation_node
 from one_dragon.base.operation.operation_notify import NotifyTiming, node_notify
@@ -21,6 +22,7 @@ from one_dragon.utils import cv2_utils, str_utils
 from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 from zzz_od.application.zzz_application import ZApplication
+from zzz_od.const import game_const
 from zzz_od.context.zzz_context import ZContext
 from zzz_od.operation.back_to_normal_world import BackToNormalWorld
 from zzz_od.operation.deploy import Deploy
@@ -87,9 +89,32 @@ class DeadlyAssaultApp(ZApplication):
         self.battle_start_time: float = 0.0   # 战斗开始时间戳
         self.is_prepare_only_run: bool = False  # 分天运行模式：第1天仅做预处理，第2天才完整战斗
 
-    def save_screenshot(self, prefix: str | None = None) -> str:
-        """保存运行调试/错误截图至插件专属数据目录 plugin_data/deadly_assault，避免污染主仓库。"""
-        if self.last_screenshot is None:
+    @staticmethod
+    def _mask_uid(screen: MatLike) -> MatLike:
+        """沿用主仓 ZPcController.fill_uid_black 规则，遮罩右下角 UID 区域。"""
+        rect = ScreenNormalWorldEnum.UID.value.rect
+        h, w = screen.shape[:2]
+        if (w, h) == (1920, 1080):
+            pos = [rect.x1, rect.y1, rect.width, rect.height]
+        else:
+            sx, sy = w / 1920.0, h / 1080.0
+            pos = [
+                int(rect.x1 * sx),
+                int(rect.y1 * sy),
+                max(1, int(rect.width * sx)),
+                max(1, int(rect.height * sy)),
+            ]
+        return cv2_utils.mark_area_as_color(
+            screen,
+            pos=pos,
+            color=game_const.YOLO_DEFAULT_COLOR,
+            new_image=True,
+        )
+
+    def save_screenshot(self, prefix: str | None = None, image: MatLike | None = None) -> str:
+        """保存运行调试/错误截图（已按主仓规则遮罩 UID）至 plugin_data/deadly_assault，避免污染主仓库。"""
+        target_img = image if image is not None else self.last_screenshot
+        if target_img is None:
             return ''
         if prefix is None:
             prefix = self.__class__.__name__
@@ -99,10 +124,38 @@ class DeadlyAssaultApp(ZApplication):
         file_name = f"{prefix}_{round(time.time() * 1000)}"
         file_path = os.path.join(data_dir, f"{file_name}.png")
 
-        bgr_image = cv2.cvtColor(self.last_screenshot, cv2.COLOR_RGB2BGR)
-        cv2.imwrite(file_path, bgr_image)
+        masked = self._mask_uid(target_img)
+        cv2_utils.save_image(masked, file_path)
         log.info('插件运行截图已保存至: %s', file_path)
         return file_path
+
+    def after_operation_done(self, result: OperationResult) -> None:
+        """只要任务异常停止（失败、超时、人工中断等非成功结束），自动保存已打码 UID 的现场截图。"""
+        if not result.success:
+            try:
+                capture = None
+                if self.ctx.controller is not None:
+                    try:
+                        _, capture = self.ctx.controller.screenshot()
+                    except Exception:
+                        capture = None
+                if capture is None:
+                    capture = self.last_screenshot
+                if capture is not None:
+                    node_name = self._current_node.cn if self._current_node is not None else '未知节点'
+                    file_path = self.save_screenshot(
+                        prefix=f'{self.__class__.__name__}_error',
+                        image=capture,
+                    )
+                    log.warning(
+                        '危局强袭战异常停止 (节点=%s, 原因=%s)，现场截图(已遮罩UID)已保存至: %s',
+                        node_name,
+                        result.status,
+                        file_path,
+                    )
+            except Exception:
+                log.warning('保存异常停止现场截图失败', exc_info=True)
+        super().after_operation_done(result)
 
     def is_in_deadly_assault_main(self, screen: MatLike | None) -> bool:
         """判断是否处于危局强袭战主界面。"""
