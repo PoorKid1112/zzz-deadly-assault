@@ -126,6 +126,51 @@ class DeadlyAssaultApp(ZApplication):
                 return True
         return False
 
+    def has_extreme_unlock_dialog(self, screen: MatLike | None) -> bool:
+        """在弹窗提示区域 OCR 判定是否出现 9 星解锁弹窗（已解锁本期绝境模式）。"""
+        if screen is None:
+            return False
+        prompt_area = self.ctx.screen_loader.get_area('危局强袭战-主界面', '绝境解锁-提示')
+        if prompt_area is None:
+            prompt_area = ScreenArea(
+                area_name='绝境解锁-提示',
+                pc_rect=Rect(760, 480, 1160, 570),
+                text='已解锁本期绝境模式',
+                lcs_percent=0.6,
+            )
+        ocr_map = self.ctx.ocr_service.get_ocr_result_map(
+            image=screen,
+            rect=prompt_area.rect,
+            crop_first=True,
+        )
+        for raw_text in ocr_map.keys():
+            text = raw_text.strip()
+            if '绝境模式' in text or ('解锁' in text and '绝境' in text):
+                return True
+        return False
+
+    def click_extreme_unlock_confirm(self, screen: MatLike | None) -> OperationRoundResult:
+        """先在绝境解锁弹窗确认区域 OCR 识别「确认」，匹配成功后才点击识别中心。"""
+        if screen is None:
+            return self.round_retry('截图为空，无法识别绝境解锁确认按钮', wait=1.5)
+        confirm_area = self.ctx.screen_loader.get_area('危局强袭战-主界面', '绝境解锁-确认')
+        if confirm_area is None:
+            confirm_area = ScreenArea(
+                area_name='绝境解锁-确认',
+                pc_rect=Rect(820, 590, 1100, 665),
+                text='确认',
+                lcs_percent=0.7,
+            )
+        return self.round_by_ocr_and_click(
+            screen,
+            target_cn='确认',
+            area=confirm_area,
+            lcs_percent=confirm_area.lcs_percent,
+            crop_first=True,
+            success_wait=2.0,
+            retry_wait=1.5,
+        )
+
     def click_red_feature_in_rect(
         self,
         screen: MatLike | None,
@@ -294,9 +339,16 @@ class DeadlyAssaultApp(ZApplication):
 
     @node_from(from_name='确认传送')
     @node_from(from_name='开始', status='已在危局强袭战主界面')
-    @operation_node(name='等待主界面加载')
+    @operation_node(name='等待主界面加载', node_max_retry_times=5)
     def wait_main_screen(self) -> OperationRoundResult:
         """等待危局强袭战主界面加载完毕，并预检当前周期 3 个首领槽位完成进度 (Step 6)。"""
+        if self.has_extreme_unlock_dialog(self.last_screenshot):
+            log.info('等待主界面加载时检测到「已解锁本期绝境模式」弹窗，OCR 识别确认按钮并点击')
+            confirm_res = self.click_extreme_unlock_confirm(self.last_screenshot)
+            if confirm_res.is_success:
+                return self.round_wait('已确认绝境模式解锁弹窗，等待危局强袭战主界面加载', wait=1.5)
+            return confirm_res
+
         if self.is_in_deadly_assault_main(self.last_screenshot):
             # 缓冲 0.5 秒待下方首领卡片文字/分数完全渲染
             time.sleep(0.5)
@@ -642,6 +694,13 @@ class DeadlyAssaultApp(ZApplication):
         - 第 3 轮 (Step 21): 点击左右侧剩余 empty -> 点击右侧槽位
         - 检测并验证目标槽位确实包含 EMPTY 标识后，点击其精确中心坐标；全部完成则进入荣誉酬赏。
         """
+        if self.has_extreme_unlock_dialog(self.last_screenshot):
+            log.info('选择首领关卡前检测到「已解锁本期绝境模式」弹窗，OCR 识别确认按钮并点击')
+            confirm_res = self.click_extreme_unlock_confirm(self.last_screenshot)
+            if confirm_res.is_success:
+                return self.round_wait('已确认绝境模式解锁弹窗，重新扫描首领槽位', wait=1.0)
+            return confirm_res
+
         if self.boss_cycle >= 3:
             log.info('3 轮关卡已全部挑战完毕，进入领奖流程')
             if self.run_record is not None:
@@ -998,9 +1057,16 @@ class DeadlyAssaultApp(ZApplication):
         )
 
     @node_from(from_name='点击退出结算')
-    @operation_node(name='战斗后等待主界面')
+    @operation_node(name='战斗后等待主界面', node_max_retry_times=5)
     def wait_after_battle(self) -> OperationRoundResult:
-        """战斗结束后等待返回危局强袭战主界面 (Step 25)。"""
+        """战斗结束后等待返回危局强袭战主界面，若弹出 9 星绝境模式解锁弹窗则先 OCR 确认 (Step 25)。"""
+        if self.has_extreme_unlock_dialog(self.last_screenshot):
+            log.info('战斗后返回主界面时检测到「已解锁本期绝境模式」弹窗，OCR 识别确认按钮并点击')
+            confirm_res = self.click_extreme_unlock_confirm(self.last_screenshot)
+            if confirm_res.is_success:
+                return self.round_wait('已确认绝境模式解锁弹窗，等待返回主界面', wait=1.5)
+            return confirm_res
+
         if self.is_in_deadly_assault_main(self.last_screenshot):
             log.info('已成功返回危局强袭战主界面')
             if self.run_record is not None and 0 <= self.current_target_slot < 3:
@@ -1013,12 +1079,39 @@ class DeadlyAssaultApp(ZApplication):
 
     @node_from(from_name='等待主界面加载', status=STATUS_ALL_BOSSES_DONE)
     @node_from(from_name='选择首领关卡', status=STATUS_ALL_BOSSES_DONE)
+    @operation_node(name='检查绝境解锁弹窗', node_max_retry_times=5)
+    def check_extreme_unlock_dialog(self) -> OperationRoundResult:
+        """在进入荣誉酬赏前防抖检查 9 星后可能延迟弹出的「已解锁本期绝境模式」弹窗。"""
+        # 防抖轮询：最多等待 1.5 秒（0.0s / 0.5s / 1.0s / 1.5s），兼容主界面先渲染后弹窗淡入的情况
+        for idx in range(4):
+            if self.has_extreme_unlock_dialog(self.last_screenshot):
+                break
+            if idx < 3:
+                time.sleep(0.5)
+                self.last_screenshot = self.screenshot()
+
+        if self.has_extreme_unlock_dialog(self.last_screenshot):
+            log.info('检测到「已解锁本期绝境模式」弹窗，OCR 识别确认按钮并点击')
+            return self.click_extreme_unlock_confirm(self.last_screenshot)
+
+        log.info('未出现绝境模式解锁弹窗，进入荣誉酬赏流程')
+        return self.round_success()
+
+    @node_from(from_name='检查绝境解锁弹窗')
     @operation_node(name='点击荣誉酬赏', node_max_retry_times=5)
     def click_reward_icon(self) -> OperationRoundResult:
         """检测左下角荣誉酬赏并点击其上方图标 (Step 26)。"""
         if not self.config.claim_rewards:
             log.info('配置设置为不领取荣誉酬赏，跳过')
             return self.round_success(self.STATUS_SKIP_REWARD)
+
+        # 容错兜底：若绝境模式解锁弹窗在此刻延迟出现，先 OCR 识别并点击确认
+        if self.has_extreme_unlock_dialog(self.last_screenshot):
+            log.info('点击荣誉酬赏前检测到「已解锁本期绝境模式」弹窗，OCR 识别确认按钮并点击')
+            confirm_res = self.click_extreme_unlock_confirm(self.last_screenshot)
+            if confirm_res.is_success:
+                return self.round_wait('已确认绝境模式解锁弹窗，继续识别荣誉酬赏', wait=1.0)
+            return confirm_res
 
         # 检测左下角固定区域是否包含“荣誉酬赏”文字
         area = self.ctx.screen_loader.get_area('危局强袭战-主界面', '荣誉酬赏')

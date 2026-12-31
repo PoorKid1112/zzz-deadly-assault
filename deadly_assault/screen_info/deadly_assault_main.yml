@@ -27,6 +27,14 @@ area_list:
     pc_rect: [950, 850, 1200, 950]
   - area_name: 槽位-右
     pc_rect: [1400, 850, 1650, 950]
+  - area_name: 绝境解锁-提示
+    pc_rect: [760, 480, 1160, 570]
+    text: 已解锁本期绝境模式
+    lcs_percent: 0.6
+  - area_name: 绝境解锁-确认
+    pc_rect: [820, 590, 1100, 665]
+    text: 确认
+    lcs_percent: 0.7
   - area_name: 返回
     pc_rect: [82, 13, 150, 90]
     template_sub_dir: menu
